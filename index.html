@@ -508,6 +508,10 @@
   #colourDrawer:not(.open) #customSection{ display:none; }
   #customSection{ margin-top:10px; padding-top:8px; border-top:1px solid var(--line); }
   .drawer-title{ font-size:11px; font-weight:600; color:var(--ink-dim); margin-bottom:8px; text-transform:uppercase; letter-spacing:.04em; }
+  .custom-head{ display:flex; align-items:center; justify-content:space-between; margin-bottom:8px; }
+  .custom-head .drawer-title{ margin-bottom:0; }
+  #clearCustomBtn{ height:30px; padding:0 10px; font-size:11px; }
+  #clearCustomBtn[hidden]{ display:none; }
   .custom-swatch .del{
     position:absolute; top:-5px; right:2px;
     width:17px;height:17px; border-radius:50%;
@@ -755,7 +759,10 @@
     <div id="colourDrawer">
       <div class="colour-grid" id="pigmentShelf"></div>
       <div id="customSection">
-        <div class="drawer-title">Custom colours</div>
+        <div class="custom-head">
+          <div class="drawer-title">Custom colours</div>
+          <button class="btn danger sbtn" id="clearCustomBtn" hidden>Clear all</button>
+        </div>
         <div class="colour-grid" id="customSwatches"></div>
       </div>
     </div>
@@ -1607,7 +1614,7 @@ let wellGeo=null, wellMask=null;
 
 const paletteState = {
   tool: 'add',            // 'add' | 'mix' | 'eye' | 'water'
-  brushSize: 46,
+  brushSizes: { add:46, mix:46, cloth:46 },  // each tool remembers its own size
   waterVolume: 55,         // 0-100 — how much water the water tool adds per touch (swaps in for brush size)
   loaded: new Float32Array(NP),   // pigment vector the Add brush currently deposits
   mixLoad: new Float32Array(NP),  // pigment vector currently carried by the Mix brush
@@ -1919,12 +1926,11 @@ function buildCustomShelf(){
     d.querySelector('.lbl').addEventListener('click', ()=>selectPigment(i));
     d.querySelector('.del').addEventListener('click', (ev)=>{
       ev.stopPropagation();
-      clearCustomPigmentSlot(slot);
-      if(paletteState.selectedPigment===i) selectPigment(0);
-      buildCustomShelf();
+      removeCustomColours([slot]);
     });
     el.appendChild(d);
   });
+  document.getElementById('clearCustomBtn').hidden = !any;
   const hintEl = document.getElementById('customEmptyHint');
   if(!any){
     const h = document.createElement('div');
@@ -1934,6 +1940,31 @@ function buildCustomShelf(){
     el.appendChild(h);
   }
 }
+
+// Deletes saved custom colours, along with any of their paint still on the
+// palette (otherwise it would turn white, or take on the next colour added).
+function removeCustomColours(slots){
+  const gone = slots.map(slot=>NP_BASE+slot);
+  slots.forEach(clearCustomPigmentSlot);
+  if(field){
+    for(let idx=0; idx<field.length; idx+=NP){
+      for(const i of gone) field[idx+i]=0;
+    }
+    renderRect(0,0,fieldW,fieldH);
+    renderWetOverlay();
+  }
+  gone.forEach(i=>{ paletteState.loaded[i]=0; paletteState.mixLoad[i]=0; });
+  if(paletteState.loaded.some(v=>v>0)) updateCurrentColorDisplay(paletteState.loaded);
+  else selectPigment(0);
+  buildCustomShelf();
+}
+document.getElementById('clearCustomBtn').addEventListener('click', ()=>{
+  const slots = customColors.map((c,slot)=>c ? slot : -1).filter(slot=>slot>=0);
+  if(!slots.length) return;
+  if(!confirm('Clear all custom colours? Any of their paint on the palette is removed too.')) return;
+  removeCustomColours(slots);
+  showToast('Custom colours cleared');
+});
 
 function highlightShelf(i){
   document.querySelectorAll('[data-pidx]').forEach(el=>{
@@ -1962,6 +1993,12 @@ function updatePaletteHint(){
   }
 }
 
+// Paint, Mix and Cloth each keep their own size. The picker shares Paint's.
+function sizeKey(){
+  const t = paletteState.tool;
+  return (t==='mix' || t==='cloth') ? t : 'add';
+}
+
 // The brush-size slider doubles up as a water-volume slider: same control,
 // different range/label/units depending on which tool is active.
 function syncSizeSlider(){
@@ -1974,10 +2011,11 @@ function syncSizeSlider(){
     input.value = paletteState.waterVolume;
     val.textContent = Math.round(paletteState.waterVolume)+'%';
   } else {
-    lbl.textContent = 'Brush';
+    const k = sizeKey();
+    lbl.textContent = {add:'Brush', mix:'Mix', cloth:'Cloth'}[k];
     input.min = 8; input.max = 120;
-    input.value = paletteState.brushSize;
-    val.textContent = Math.round(paletteState.brushSize)+'px';
+    input.value = paletteState.brushSizes[k];
+    val.textContent = Math.round(paletteState.brushSizes[k])+'px';
   }
 }
 
@@ -2001,7 +2039,7 @@ document.getElementById('paletteBrushSize').addEventListener('input',(e)=>{
     paletteState.waterVolume = v;
     document.getElementById('paletteSizeVal').textContent = v+'%';
   } else {
-    paletteState.brushSize = v;
+    paletteState.brushSizes[sizeKey()] = v;
     document.getElementById('paletteSizeVal').textContent = v+'px';
   }
 });
@@ -2159,9 +2197,20 @@ customHexInput.addEventListener('keydown', (e)=>{
   if(e.key==='Enter') insertCustomHex();
   else customHexInput.classList.remove('invalid');
 });
+// Pasting into the box (Ctrl/Cmd+V or long-press > Paste) adds a hex code
+// straight away. Anything else pastes as normal text.
+customHexInput.addEventListener('paste', (e)=>{
+  const hex = normalizeHex(e.clipboardData && e.clipboardData.getData('text'));
+  if(!hex) return;
+  e.preventDefault();
+  addCustomColour(hex);
+});
 // Quick paste: read the clipboard and add it straight away if (and only if)
 // it's a hex code.
 pasteHexBtn.addEventListener('click', async ()=>{
+  // A code already sitting in the box needs no clipboard permission at all.
+  const typed = normalizeHex(customHexInput.value);
+  if(typed){ addCustomColour(typed); return; }
   if(!navigator.clipboard || !navigator.clipboard.readText){
     showToast('Clipboard unavailable — paste into the box instead');
     customHexInput.focus();
@@ -2383,7 +2432,7 @@ function paletteCoords(e){
 }
 function currentRadius(pressure){
   const p = pressure||1;
-  return Math.max(3, (paletteState.brushSize/2) * (0.55+0.45*p));
+  return Math.max(3, (paletteState.brushSizes[sizeKey()]/2) * (0.55+0.45*p));
 }
 
 paletteCanvas.addEventListener('pointerdown',(e)=>{
